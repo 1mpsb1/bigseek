@@ -4,8 +4,19 @@ import gc
 import time
 from datetime import datetime
 
-from PyQt6.QtCore import QByteArray, QCoreApplication, QEvent, QPoint, QTimer, QUrl, Qt
-from PyQt6.QtGui import QColor, QDesktopServices, QGuiApplication, QKeySequence, QShortcut
+from PyQt6.QtCore import QByteArray, QCoreApplication, QEvent, QPoint, QRect, QRectF, QTimer, QUrl, Qt
+from PyQt6.QtGui import (
+    QActionGroup,
+    QColor,
+    QDesktopServices,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShortcut,
+)
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QApplication,
@@ -28,6 +39,10 @@ from PyQt6.QtWidgets import (
 )
 
 from ..config import Settings, data_root, normalize_domain
+from ..api_bridge import ApiBridge
+from ..api_server import ApiServer
+from ..festive import GarlandWidget, SnowOverlay, festive_season
+from ..palette import COLOR_HEX, COLOR_NAMES, COLOR_RANK, SESSION_COLORS, normalize_color
 from ..prompts import compaction_prompt, resume_prompt
 from ..sessions import (
     STATE_BLOCKED,
@@ -99,6 +114,16 @@ class MainWindow(QMainWindow):
         self.save_timer.setInterval(1200)
         self.save_timer.timeout.connect(self._flush)
 
+        # Local OpenAI-compatible API: HTTP threads only enqueue jobs; all
+        # browser work happens on the Qt main thread through ApiBridge.
+        self.api_bridge = ApiBridge(self, self)
+        self.api_server = ApiServer(self, self)
+        self.api_server.submitted.connect(self.api_bridge.enqueue)
+        self.api_server.failed.connect(
+            lambda text: self.statusBar().showMessage(text, 8000)
+        )
+        self._api_signature: tuple | None = None
+
         # QtWebEngine can keep its compositor surface at an old offset after
         # the view was moved; a delayed nudge forces a clean repaint.
         self._repaint_timer = QTimer(self)
@@ -124,15 +149,28 @@ class MainWindow(QMainWindow):
 
         self.refresh_cards()
         QTimer.singleShot(0, self._startup_load)
+        QTimer.singleShot(900, self._sync_api)
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
         central = QWidget()
         central.setObjectName("root")
         self.setCentralWidget(central)
-        lay = QHBoxLayout(central)
+        outer = QVBoxLayout(central)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        # New Year garland lives in the layout (not over the toolbar), so it
+        # never covers buttons; it is hidden outside December-January.
+        self.garland = GarlandWidget()
+        self.garland.hide()
+        outer.addWidget(self.garland, 0)
+
+        row = QWidget()
+        lay = QHBoxLayout(row)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(0)
+        outer.addWidget(row, 1)
 
         self.sidebar = self._build_sidebar()
         right = QWidget()
@@ -170,6 +208,13 @@ class MainWindow(QMainWindow):
         )
         self.splitter.splitterMoved.connect(self._on_splitter_moved)
         self._apply_sidebar_state()
+
+        # Snow is drawn on top of the Qt chrome but clipped away from the
+        # embedded browser, so the DeepSeek page keeps its own pixels.
+        self.snow = SnowOverlay(self)
+        self.snow.hide()
+        self._festive_enabled: bool | None = None
+        self._sync_festive()
 
         self.statusBar().showMessage("Готово", 3000)
 
@@ -209,6 +254,8 @@ class MainWindow(QMainWindow):
             self.settings.sidebar_visible = True
             self._side_save_timer.start()
         self._repaint_timer.start()
+        if hasattr(self, "snow"):
+            self._update_snow_exclusion()
 
     def toggle_sidebar(self) -> None:
         visible = not self.sidebar.isVisible()
@@ -221,6 +268,8 @@ class MainWindow(QMainWindow):
         self._sync_sidebar_button(visible)
         self.settings.save(self.root / "settings.json")
         self._repaint_timer.start()
+        if hasattr(self, "snow"):
+            self._update_snow_exclusion()
         self.statusBar().showMessage(
             "Панель сессий показана" if visible else "Панель сессий скрыта", 2500
         )
@@ -228,6 +277,9 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------- window geometry
     def showEvent(self, event) -> None:
         super().showEvent(event)
+        if hasattr(self, "snow") and self.snow.isVisible():
+            self.snow.setGeometry(self.rect())
+            self._update_snow_exclusion()
         if self._geometry_checked:
             return
         self._geometry_checked = True
@@ -265,6 +317,9 @@ class MainWindow(QMainWindow):
         super().resizeEvent(event)
         if hasattr(self, "_repaint_timer"):
             self._repaint_timer.start()
+        if hasattr(self, "snow") and self.snow.isVisible():
+            self.snow.setGeometry(self.rect())
+            self._update_snow_exclusion()
 
     def changeEvent(self, event) -> None:
         super().changeEvent(event)
@@ -289,6 +344,30 @@ class MainWindow(QMainWindow):
             view.update()
         except Exception:
             pass
+
+    # ------------------------------------------------------------- festive
+    def _sync_festive(self) -> None:
+        enabled = bool(getattr(self.settings, "festive_effects", True)) and festive_season()
+        if self._festive_enabled == enabled:
+            return
+        self._festive_enabled = enabled
+        if enabled:
+            self.garland.show()
+            self.snow.setGeometry(self.rect())
+            self._update_snow_exclusion()
+            self.snow.show()
+            self.snow.raise_()
+        else:
+            self.garland.hide()
+            self.snow.hide()
+
+    def _update_snow_exclusion(self) -> None:
+        view = self.current_view()
+        rects = []
+        if view is not None and view.isVisible() and self.stack.currentWidget() is view:
+            top_left = view.mapTo(self, QPoint(0, 0))
+            rects.append(QRect(top_left, view.size()))
+        self.snow.set_exclusions(rects)
 
     def _build_sidebar(self) -> QWidget:
         side = QFrame()
@@ -545,6 +624,8 @@ class MainWindow(QMainWindow):
         self.banner.hide()
         self._sync_nav_buttons()
         self.refresh_cards()
+        if hasattr(self, "snow"):
+            self._update_snow_exclusion()
 
     # ------------------------------------------------------------- sessions
     def current_view(self) -> QWebEngineView | None:
@@ -598,6 +679,8 @@ class MainWindow(QMainWindow):
         self.current_sid = sid
         self.stack.setCurrentWidget(view)
         self.setWindowTitle(f"BigSeek Desktop — {session.name}")
+        if hasattr(self, "snow"):
+            self._update_snow_exclusion()
         self.settings.last_session_id = sid
         session.last_used = datetime.now().isoformat(timespec="seconds")
         session.roll_day()
@@ -769,6 +852,16 @@ class MainWindow(QMainWindow):
             self._update_banner()
             self._sync_header()
 
+    def context_limit_for(self, session: Session | None = None) -> int:
+        """The site's own context window when available, else the manual one."""
+        site = int(getattr(session, "context_window", 0) or 0) if session is not None else 0
+        if getattr(self.settings, "context_limit_auto", True):
+            # Before the first scan the site window is unknown. DeepSeek's
+            # current model has a 1M window; showing the stale 128K default
+            # would make every chat look full.
+            return site or 1_048_576
+        return max(0, int(self.settings.context_limit or 0))
+
     def effective_state(self, session: Session) -> str:
         if self.settings.auto_reset_status:
             now = time.time()
@@ -795,7 +888,7 @@ class MainWindow(QMainWindow):
                 self._schedule_save()
             else:
                 return STATE_LIMITED
-        limit = self.settings.context_limit
+        limit = self.context_limit_for(session)
         if limit > 0 and session.used_context_tokens >= limit * self.settings.context_warn:
             return STATE_WARN
         return STATE_OK
@@ -891,8 +984,23 @@ class MainWindow(QMainWindow):
         QCoreApplication.processEvents()
 
     # ---------------------------------------------------------------- cards
+    def _ordered_sessions(self) -> list[Session]:
+        sessions = list(self.store.sessions)
+        if not bool(getattr(self.settings, "sort_by_color", False)):
+            return sessions
+
+        ranked = list(enumerate(sessions))
+        ranked.sort(
+            key=lambda pair: (
+                COLOR_RANK.get(normalize_color(pair[1].color), 0),
+                pair[0],
+            )
+        )
+        return [session for _index, session in ranked]
+
     def refresh_cards(self) -> None:
-        ids = [s.id for s in self.store.sessions]
+        sessions = self._ordered_sessions()
+        ids = [s.id for s in sessions]
         if ids != self._card_order:
             while self.cards_layout.count():
                 item = self.cards_layout.takeAt(0)
@@ -909,14 +1017,14 @@ class MainWindow(QMainWindow):
             self.cards_layout.addStretch(1)
             self._card_order = ids
 
-        for session in self.store.sessions:
+        for session in sessions:
             card = self.cards.get(session.id)
             if card is None:
                 continue
             card.bind(
                 session,
                 self.effective_state(session),
-                self.settings.context_limit,
+                self.context_limit_for(session),
                 session.id == self.current_sid,
             )
 
@@ -1028,6 +1136,7 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------- monitoring
     def _poll_current(self) -> None:
         # Scheduled quota resets happen even when no page is loaded.
+        self._sync_festive()
         if self._check_limit_resets():
             self.refresh_cards()
             self._sync_header()
@@ -1080,8 +1189,21 @@ class MainWindow(QMainWindow):
         ctx_items = result.get("ctxItems")
         if not isinstance(ctx_items, dict):
             ctx_items = {}
-        ctx_ok = bool(result.get("ctxMeasured")) and ctx_tokens > 0
-        if ctx_ok and session.measure_context(ctx_chars, ctx_tokens, chat_key, ctx_items):
+        exact_tokens = int(result.get("exactTokens") or 0)
+        usage_quota = result.get("usageQuota")
+        if not isinstance(usage_quota, dict):
+            usage_quota = None
+        ctx_window = int(result.get("ctxWindow") or 0)
+        ctx_ok = (bool(result.get("ctxMeasured")) and ctx_tokens > 0) or exact_tokens > 0
+        if ctx_ok and session.measure_context(
+            ctx_chars,
+            ctx_tokens,
+            chat_key,
+            ctx_items,
+            exact_tokens=exact_tokens,
+            quota=usage_quota,
+            context_window=ctx_window,
+        ):
             self._schedule_save()
 
         last429 = float(result.get("last429At") or 0) / 1000.0
@@ -1133,9 +1255,9 @@ class MainWindow(QMainWindow):
                 self.usage_chip.setProperty("tone", "")
                 self._restyle(self.usage_chip)
             return
-        limit = self.settings.context_limit
+        limit = self.context_limit_for(session)
         used = session.used_context_tokens
-        if session.context_chars > 0:
+        if session.context_tokens > 0:
             self.usage_chip.setText(
                 f"{format_count(used)}/{human_tokens(limit)}"
             )
@@ -1149,9 +1271,32 @@ class MainWindow(QMainWindow):
         measured = (
             f"Контекст: ~{format_count(used)} из {format_count(limit)} токенов "
             f"(после последнего сброса счётчика). "
-            if session.context_chars > 0
+            if session.context_tokens > 0
             else "Контекст ещё не измерен. "
         )
+        quota = (session.context_quota or {}).get(session.context_chat) or {}
+        if isinstance(quota, dict) and quota:
+            parts = []
+            if quota.get("cacheHit"):
+                parts.append(f"кэш {format_count(int(quota['cacheHit']))}")
+            if quota.get("cacheMiss"):
+                parts.append(f"промах {format_count(int(quota['cacheMiss']))}")
+            if quota.get("output"):
+                parts.append(f"ответ {format_count(int(quota['output']))}")
+            try:
+                cost = float(quota.get("costUsd") or 0)
+            except (TypeError, ValueError):
+                cost = 0.0
+            percent = 0
+            try:
+                percent = int(round(float(quota.get("percent") or 0) * 100))
+            except (TypeError, ValueError):
+                percent = 0
+            extra = ", ".join(parts)
+            if extra:
+                measured += f"Последний ход: {extra}, ${cost:.6f}. "
+            if percent:
+                measured += f"Заполнение по версии сайта: {percent}%. "
         self.usage_chip.setToolTip(
             f"Сессия «{session.name}»: {STATE_TITLES.get(state, state)}. "
             + measured
@@ -1167,7 +1312,8 @@ class MainWindow(QMainWindow):
         """
         chip = self.usage_chip
         chip.ensurePolished()
-        limit = max(1, int(self.settings.context_limit or 0))
+        session = self.store.get(self.current_sid or "")
+        limit = max(1, int(self.context_limit_for(session) or 0))
         # Exact token counts are shown now, so reserve room for the widest
         # realistic value plus one extra digit (the counter may pass the limit).
         digits = max(3, len(str(limit)) + 1)
@@ -1187,7 +1333,7 @@ class MainWindow(QMainWindow):
             self.banner.hide()
             return
 
-        limit = self.settings.context_limit
+        limit = self.context_limit_for(session)
 
         def set_banner_state(value: str) -> None:
             # Re-polishing the banner style on every poll is pointless and can
@@ -1264,7 +1410,7 @@ class MainWindow(QMainWindow):
         compact = compaction_prompt(
             session.name,
             session.used_context_tokens or 0,
-            self.settings.context_limit,
+            self.context_limit_for(session),
             date,
         )
         resume = resume_prompt(session.name, date)
@@ -1289,7 +1435,7 @@ class MainWindow(QMainWindow):
             return
         if session.id in self._auto_transfer_attempted:
             return
-        limit = max(0, int(self.settings.context_limit or 0))
+        limit = max(0, int(self.context_limit_for(session) or 0))
         percent = max(1, min(99, int(self.settings.auto_transfer_percent or 0)))
         if limit <= 0 or session.used_context_tokens < limit * percent / 100.0:
             return
@@ -1409,8 +1555,33 @@ class MainWindow(QMainWindow):
         if self._transfer is None and self.transfer_panel.isVisible():
             self.transfer_panel.hide()
 
+    def _sync_api(self, force: bool = False) -> None:
+        settings = self.settings
+        if settings.api_enabled and not settings.api_key:
+            self.api_server.ensure_key()
+        signature = (
+            bool(settings.api_enabled),
+            str(settings.api_host),
+            int(settings.api_port),
+            bool(settings.api_require_key),
+            str(settings.api_key),
+        )
+        changed = signature != self._api_signature
+        self._api_signature = signature
+        if self.api_server.running() and (force or changed):
+            self.api_server.stop()
+        if not settings.api_enabled:
+            return
+        if not self.api_server.running():
+            if self.api_server.start():
+                self.statusBar().showMessage(
+                    f"API запущен: {self.api_server.base_url()}", 6000
+                )
+
     def open_settings(self) -> None:
-        dialog = SettingsDialog(self.settings, self.root, self)
+        dialog = SettingsDialog(
+            self.settings, self.root, self, sessions=list(self.store.sessions)
+        )
         if dialog.exec() == dialog.DialogCode.Accepted:
             self.apply_settings(dialog.result_settings())
 
@@ -1437,6 +1608,8 @@ class MainWindow(QMainWindow):
         self.refresh_cards()
         self._sync_header()
         self._update_banner()
+        self._sync_api(force=True)
+        self._sync_festive()
 
     def open_manager(self) -> None:
         dialog = SessionManagerDialog(self, self)
@@ -1444,6 +1617,42 @@ class MainWindow(QMainWindow):
         self.refresh_cards()
         self._sync_header()
         self._update_banner()
+
+    def _color_icon(self, hexv: str) -> QIcon:
+        pixmap = QPixmap(14, 14)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        rect = QRectF(1.0, 1.0, 12.0, 12.0)
+        if hexv:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(hexv))
+        else:
+            painter.setPen(QPen(QColor("#5a5a5a"), 1))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(rect, 3.0, 3.0)
+        painter.end()
+        return QIcon(pixmap)
+
+    def set_session_color(self, sid: str, key: str) -> None:
+        session = self.store.get(sid)
+        if session is None:
+            return
+        session.color = normalize_color(key)
+        self._schedule_save()
+        self.refresh_cards()
+        self.statusBar().showMessage(
+            f"Цвет сессии: {COLOR_NAMES.get(session.color, 'Нету')}", 2500
+        )
+
+    def _toggle_color_sort(self, checked: bool) -> None:
+        self.settings.sort_by_color = bool(checked)
+        self._schedule_save()
+        self.refresh_cards()
+        self.statusBar().showMessage(
+            "Сессии сгруппированы по цвету" if checked else "Порядок сессий: ручной",
+            2500,
+        )
 
     def _show_session_menu(self, sid: str, pos: QPoint) -> None:
         session = self.store.get(sid)
@@ -1454,6 +1663,18 @@ class MainWindow(QMainWindow):
         open_act.triggered.connect(lambda: self.activate_session(sid))
         rename_act = menu.addAction("Переименовать…")
         rename_act.triggered.connect(lambda: self.rename_session(sid))
+        color_menu = menu.addMenu("Цвет")
+        color_group = QActionGroup(color_menu)
+        color_group.setExclusive(True)
+        current_color = normalize_color(getattr(session, "color", ""))
+        for key, label, hexv in SESSION_COLORS:
+            action = color_menu.addAction(self._color_icon(hexv), label)
+            action.setCheckable(True)
+            action.setChecked(key == current_color)
+            action.triggered.connect(
+                lambda _checked=False, k=key: self.set_session_color(sid, k)
+            )
+            color_group.addAction(action)
         menu.addSeparator()
         transfer_act = menu.addAction("Перенести контекст…")
         transfer_act.triggered.connect(lambda: self.open_transfer_dialog(sid))
@@ -1485,6 +1706,10 @@ class MainWindow(QMainWindow):
         menu = QMenu(self)
         menu.addAction("Новая сессия").triggered.connect(lambda: self.create_session())
         menu.addAction("Менеджер сессий…").triggered.connect(self.open_manager)
+        sort_act = menu.addAction("Сортировать сессии по цвету")
+        sort_act.setCheckable(True)
+        sort_act.setChecked(bool(getattr(self.settings, "sort_by_color", False)))
+        sort_act.triggered.connect(self._toggle_color_sort)
         menu.addAction("Настройки…").triggered.connect(self.open_settings)
         menu.addSeparator()
         menu.addAction("Обновить страницу").triggered.connect(lambda: self._nav("reload"))
@@ -1515,6 +1740,10 @@ class MainWindow(QMainWindow):
             self._transfer = None
         self.settings.window_geometry = bytes(self.saveGeometry().toBase64()).decode()
         self.poll_timer.stop()
+        try:
+            self.api_server.stop()
+        except Exception:
+            pass
         self._flush()
         for view in list(self._popups):
             try:

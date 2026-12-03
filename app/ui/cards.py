@@ -19,6 +19,7 @@ from PyQt6.QtWidgets import (
 )
 
 from ..sessions import Session, format_count, human_tokens
+from ..palette import COLOR_HEX, COLOR_NAMES, normalize_color
 from ..theme import STATE_COLORS
 
 AVATAR_COLORS = [
@@ -95,6 +96,7 @@ class SessionCard(QFrame):
         self.setObjectName("sessionCard")
         self.setProperty("active", "false")
         self.setProperty("state", "ok")
+        self.setProperty("color", "")
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMinimumHeight(74)
 
@@ -131,7 +133,13 @@ class SessionCard(QFrame):
         self.badge = QLabel("")
         self.badge.setObjectName("badge")
         self.badge.hide()
+        # Small Ableton-style colour marker; hidden when the session has no
+        # colour so the card keeps its usual proportions.
+        self.color_dot = QLabel("")
+        self.color_dot.setFixedSize(8, 8)
+        self.color_dot.hide()
         top.addWidget(self.name_label, 1)
+        top.addWidget(self.color_dot, 0, Qt.AlignmentFlag.AlignRight)
         top.addWidget(self.badge, 0, Qt.AlignmentFlag.AlignRight)
 
         self.sub_label = ElidedLabel("")
@@ -166,6 +174,7 @@ class SessionCard(QFrame):
         self.avatar.setText((session.name.strip()[:1] or "?").upper())
         self.name_label.setText(session.name)
         self.name_label.setToolTip(session.name)
+        self._apply_color(normalize_color(getattr(session, "color", "")))
 
         limit = max(0, int(limit))
         used = session.used_context_tokens or 0
@@ -235,6 +244,26 @@ class SessionCard(QFrame):
             self.setToolTip("")
         self._apply_glow(state, active_value == "true")
         self._apply_opacity(state)
+
+    def _apply_color(self, color_key: str) -> None:
+        if self.property("color") == color_key:
+            return
+        self.setProperty("color", color_key)
+        self.name_label.setProperty("color", color_key)
+        self.sub_label.setProperty("color", color_key)
+        hexv = COLOR_HEX.get(color_key, "")
+        if hexv:
+            self.color_dot.setStyleSheet(
+                f"background: {hexv}; border-radius: 2px;"
+            )
+            self.color_dot.setToolTip(f"Цвет: {COLOR_NAMES.get(color_key, color_key)}")
+            self.color_dot.show()
+        else:
+            self.color_dot.hide()
+        for widget in (self, self.name_label, self.sub_label):
+            widget.style().unpolish(widget)
+            widget.style().polish(widget)
+            widget.update()
 
     def _fit_badge(self) -> None:
         """Use a short badge when the card is too narrow for the full one."""

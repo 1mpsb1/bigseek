@@ -84,9 +84,15 @@ class Settings:
     load_last_session: bool = True
     load_all_sessions: bool = False
     context_limit: int = 128000
+    # Prefer the context window advertised by the site's model config. It is
+    # exact and changes when DeepSeek ships a larger model; the manual value
+    # below is only a fallback.
+    context_limit_auto: bool = True
     context_warn: float = 0.75
     sidebar_width: int = 276
     sidebar_visible: bool = True
+    # Group the session list by the Ableton-style colour labels.
+    sort_by_color: bool = False
     detect_limits: bool = True
     # Clear "blocked"/"exhausted" sessions (and their token counter) once the
     # announced reset time has passed, or after a configurable number of hours.
@@ -98,6 +104,27 @@ class Settings:
     auto_transfer_percent: int = 90
     poll_seconds: int = 8
     user_agent: str = DEFAULT_USER_AGENT
+    # New Year decoration (garland + snow). Shown only from 1 December to
+    # 31 January; the switch itself disappears on 1 February.
+    festive_effects: bool = True
+    # ---------------------------------------------------------- local API
+    # Serve the browser session as an OpenAI-compatible endpoint, primarily
+    # for opencode (baseURL http://127.0.0.1:8765/v1).
+    api_enabled: bool = False
+    api_host: str = "127.0.0.1"
+    api_port: int = 8765
+    api_key: str = ""
+    api_require_key: bool = True
+    api_model: str = "deepseek-web"
+    api_session_id: str = "auto"
+    api_swap_on_unavailable: bool = True
+    api_swap_strategy: str = "least_used"
+    api_reuse_chat: bool = True
+    api_auto_transfer: bool = True
+    api_max_output_tokens: int = 8192
+    api_daily_token_limit: int = 5_000_000
+    api_rpm: int = 30
+    api_timeout: int = 300
     last_session_id: str | None = None
     window_geometry: str = ""
     zoom: dict[str, float] = field(default_factory=dict)
@@ -121,6 +148,18 @@ class Settings:
         obj.poll_seconds = max(3, int(obj.poll_seconds))
         obj.auto_reset_hours = max(1, min(72, int(obj.auto_reset_hours)))
         obj.auto_transfer_percent = max(30, min(99, int(obj.auto_transfer_percent)))
+        obj.api_host = str(obj.api_host or "127.0.0.1").strip()
+        if obj.api_host not in ("127.0.0.1", "0.0.0.0", "localhost", "::1"):
+            obj.api_host = "127.0.0.1"
+        obj.api_port = max(1024, min(65535, int(obj.api_port or 8765)))
+        obj.api_model = str(obj.api_model or "deepseek-web").strip()[:80] or "deepseek-web"
+        obj.api_session_id = str(obj.api_session_id or "auto").strip()[:40] or "auto"
+        if obj.api_swap_strategy not in ("least_used", "current", "new"):
+            obj.api_swap_strategy = "least_used"
+        obj.api_max_output_tokens = max(0, min(1_000_000, int(obj.api_max_output_tokens or 0)))
+        obj.api_daily_token_limit = max(0, int(obj.api_daily_token_limit or 0))
+        obj.api_rpm = max(0, min(10000, int(obj.api_rpm or 0)))
+        obj.api_timeout = max(30, min(1800, int(obj.api_timeout or 300)))
         if not isinstance(obj.zoom, dict):
             obj.zoom = {}
         return obj

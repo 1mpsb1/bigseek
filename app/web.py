@@ -16,6 +16,7 @@ from PyQt6.QtWebEngineCore import (
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 
 from .config import Settings
+from .fingerprint import fingerprint_script, load_fingerprint
 
 # ---------------------------------------------------------------------------
 # Injected into every page of every profile (main world, at document creation).
@@ -77,7 +78,12 @@ MONITOR_JS = r"""
     phrase: "",
     phraseAt: 0,
     resetAt: 0,
-    resetText: ""
+    resetText: "",
+    usage: null,
+    usageBusy: false,
+    usageBusyAt: 0,
+    usageToken: 0,
+    liveUsage: {}
   };
 
   var CHAT_RE = /\/api\/[^?#]*\/(completion|regenerate|continue|edit|branch)/i;
@@ -102,7 +108,11 @@ MONITOR_JS = r"""
           p.then(function (r) {
             st.lastStatus = r.status;
             if (r.status === 429) { st.last429At = Date.now(); }
-            if (!r.ok) {
+            if (r.ok) {
+              try {
+                r.clone().text().then(rememberLiveUsage).catch(function () {});
+              } catch (e) {}
+            } else {
               try {
                 r.clone().text().then(function (t) {
                   st.lastError = String(t || "").slice(0, 500);
@@ -143,6 +153,8 @@ MONITOR_JS = r"""
             st.lastError = String(xhr.responseText || "").slice(0, 500);
             st.lastErrorAt = Date.now();
           } catch (e) {}
+        } else {
+          try { rememberLiveUsage(xhr.responseText); } catch (e) {}
         }
       });
     } catch (e) {}
@@ -334,14 +346,230 @@ MONITOR_JS = r"""
     return "";
   }
 
-  window.__dsmScan = function () {
+  // ------------------------------------------------------------- exact usage
+  // The site keeps every message (including its exact token accounting) in
+  // IndexedDB, while only a few rows live in the virtualised DOM. The quota
+  // popover is rendered from these very fields:
+  //   accumulated_token_usage  - context size after that message
+  //   usage_breakdown          - per-turn cache hit / miss / output + USD
+  // Reading the database is far more accurate than estimating from text.
+  function qty(value) {
+    var digits = String(value == null ? "" : value).replace(/[^0-9]/g, "");
+    return digits ? parseInt(digits, 10) : 0;
+  }
+
+  function usd(value) {
+    var m = String(value == null ? "" : value).match(/-?\d+(?:\.\d+)?/);
+    return m ? parseFloat(m[0]) : 0;
+  }
+
+  function siteWindow() {
+    try {
+      var raw = localStorage.getItem("__ds_remote_feature_store_model") || "";
+      var store = JSON.parse(raw);
+      var models = (((store || {}).entries || {}).model_configs || {}).value || [];
+      var pick = null;
+      for (var i = 0; i < models.length; i++) {
+        if (models[i] && models[i].is_default) { pick = models[i]; break; }
+      }
+      if (!pick && models.length) { pick = models[0]; }
+      var chars = pick ? parseInt(pick.input_character_limit || 0, 10) : 0;
+      if (chars > 0) { return Math.round(chars / 2.5); }
+    } catch (e) {}
+    return 0;
+  }
+
+  function quotaFromBreakdown(ub, acc, messageId) {
+    if (typeof ub === "string") {
+      try { ub = JSON.parse(ub); } catch (e) { ub = null; }
+    }
+    if (!ub) { return null; }
+    var hit = 0, miss = 0, out = 0;
+    var sections = ub.sections || [];
+    for (var s = 0; s < sections.length; s++) {
+      var items = sections[s].items || [];
+      for (var it = 0; it < items.length; it++) {
+        var item = items[it] || {};
+        var q = qty(item.quantity);
+        var sub = String(item.subtitle || "").toLowerCase();
+        var title = String(item.title || "").toLowerCase();
+        if (sub.indexOf("hit") >= 0) { hit += q; }
+        else if (sub.indexOf("miss") >= 0) { miss += q; }
+        else if (title.indexOf("output") >= 0) { out += q; }
+      }
+    }
+    var footer = ub.footer || {};
+    return {
+      cacheHit: hit,
+      cacheMiss: miss,
+      output: out,
+      total: hit + miss + out,
+      costUsd: usd((ub.cost || [{}])[0].value),
+      percent: typeof footer.progress === "number" ? footer.progress : 0,
+      percentText: String(footer.text || ""),
+      messageId: String(messageId || ""),
+      accumulated: parseInt(acc || 0, 10) || 0
+    };
+  }
+
+  function usageOf(msgs) {
+    var maxAcc = 0;
+    var last = null;
+    for (var i = 0; i < msgs.length; i++) {
+      var m = msgs[i] || {};
+      var acc = parseInt(m.accumulated_token_usage || 0, 10) || 0;
+      if (acc > maxAcc) { maxAcc = acc; }
+      if (m.role === "ASSISTANT" && m.usage_breakdown) { last = m; }
+    }
+    var quota = last
+      ? quotaFromBreakdown(last.usage_breakdown, last.accumulated_token_usage, last.message_id)
+      : null;
+    return { tokens: maxAcc, quota: quota, messages: msgs.length };
+  }
+
+  // DeepSeek streams the exact quota in the completion response itself
+  // (``accumulated_token_usage`` and ``usage_breakdown``). IndexedDB only gets
+  // the same numbers much later, sometimes not until the page is reloaded, so
+  // the live stream is the source for the chat that is currently open.
+  function parseLiveUsage(text) {
+    var acc = 0;
+    var breakdown = null;
+    var messageId = "";
+    var lines = String(text || "").split(/\r?\n/);
+    for (var i = 0; i < lines.length; i++) {
+      var line = lines[i].trim();
+      if (line.slice(0, 5) !== "data:") { continue; }
+      var raw = line.slice(5).trim();
+      if (!raw || raw === "[DONE]") { continue; }
+      var obj;
+      try { obj = JSON.parse(raw); } catch (e) { continue; }
+      if (!obj) { continue; }
+      if (obj.response_message_id) { messageId = String(obj.response_message_id); }
+      var batch = null;
+      if (obj.p === "response" && obj.o === "BATCH" && Array.isArray(obj.v)) {
+        batch = obj.v;
+      } else if (obj.p) {
+        batch = [obj];
+      }
+      if (batch) {
+        for (var j = 0; j < batch.length; j++) {
+          var it = batch[j] || {};
+          if (it.p === "accumulated_token_usage") {
+            acc = parseInt(it.v || 0, 10) || 0;
+          } else if (it.p === "usage_breakdown") {
+            breakdown = it.v;
+          } else if (it.p === "response_message_id") {
+            messageId = String(it.v || messageId);
+          }
+        }
+      }
+      var resp = obj.v && obj.v.response;
+      if (resp && resp.role === "ASSISTANT") {
+        if (resp.message_id) { messageId = String(resp.message_id); }
+        if (typeof resp.accumulated_token_usage === "number" && resp.accumulated_token_usage > 0) {
+          acc = resp.accumulated_token_usage;
+        }
+      }
+    }
+    if (!breakdown && !acc) { return null; }
+    var quota = breakdown ? quotaFromBreakdown(breakdown, acc, messageId) : null;
+    return { tokens: acc, quota: quota, messages: 0 };
+  }
+
+  function rememberLiveUsage(text) {
+    try {
+      var key = chatKey();
+      if (!key) { return; }
+      var data = parseLiveUsage(text);
+      if (!data || (!data.quota && !data.tokens)) { return; }
+      data.chat = key;
+      data.window = siteWindow();
+      st.liveUsage[key] = { at: Date.now(), data: data };
+      var keys = Object.keys(st.liveUsage);
+      if (keys.length > 80) {
+        var oldest = keys[0];
+        for (var i = 1; i < keys.length; i++) {
+          if ((st.liveUsage[keys[i]].at || 0) < (st.liveUsage[oldest].at || 0)) { oldest = keys[i]; }
+        }
+        delete st.liveUsage[oldest];
+      }
+    } catch (e) {}
+  }
+
+  function readUsage(force) {
+    var key = chatKey();
+    var now = Date.now();
+    if (!key) { return; }
+    if (st.usageBusy) {
+      // A read started right before the page navigated away can lose its
+      // IndexedDB callbacks and leave the flag stuck forever. Recover after
+      // a couple of seconds instead of never measuring this chat again.
+      if (now - (st.usageBusyAt || 0) < 2000) { return; }
+      st.usageBusy = false;
+    }
+    if (!force && st.usage && st.usage.key === key && now - st.usage.at < 3500) { return; }
+    st.usageBusy = true;
+    st.usageBusyAt = now;
+    var token = (st.usageToken || 0) + 1;
+    st.usageToken = token;
+    var finish = function (data) {
+      if (st.usageToken !== token) { return; }
+      st.usageBusy = false;
+      st.usageBusyAt = 0;
+      st.usage = { key: key, at: Date.now(), data: data };
+    };
+    var fail = function () {
+      if (st.usageToken !== token) { return; }
+      st.usageBusy = false;
+      st.usageBusyAt = 0;
+    };
+    try {
+      var open = indexedDB.open("deepseek-chat");
+      open.onerror = fail;
+      open.onsuccess = function () {
+        var db = open.result;
+        try {
+          if (!db.objectStoreNames.contains("history-message")) {
+            db.close();
+            return fail();
+          }
+          var tx = db.transaction("history-message", "readonly");
+          var req = tx.objectStore("history-message").get(key);
+          req.onerror = fail;
+          req.onsuccess = function () {
+            var rec = req.result;
+            try { db.close(); } catch (e) {}
+            var msgs = (rec && rec.data && rec.data.chat_messages) || [];
+            var data = usageOf(msgs);
+            data.chat = key;
+            data.window = siteWindow();
+            finish(data);
+          };
+        } catch (e) {
+          try { db.close(); } catch (x) {}
+          fail();
+        }
+      };
+    } catch (e) {
+      fail();
+    }
+  }
+
+  window.__dsmScan = function (force) {
     var body = (document.body && document.body.innerText) || "";
     try { scanText(body.slice(-2000)); } catch (e) {}
+    try { readUsage(!!force); } catch (e) {}
     var vol = { chars: 0, messages: 0, tokens: 0 };
     try { vol = volume(); } catch (e) {}
+    var key = chatKey();
+    // The live completion stream is fresher than IndexedDB; prefer it, but
+    // never report another chat's counters under the current chat id.
+    var live = (st.liveUsage && key && st.liveUsage[key]) || null;
+    var cached = (st.usage && st.usage.key === key && st.usage.data) || null;
+    var usage = (live && live.data) || cached;
     return {
       url: location.href,
-      chat: chatKey(),
+      chat: key,
       sentApi: st.sentApi,
       sentKey: st.sentKey,
       lastSendAt: st.lastSendAt,
@@ -357,9 +585,18 @@ MONITOR_JS = r"""
       ctxTokens: vol.tokens,
       ctxMessages: vol.messages,
       ctxItems: vol.items || {},
-      ctxMeasured: !!vol.measured
+      ctxMeasured: !!vol.measured,
+      exactTokens: usage ? intOrZero(usage.tokens) : 0,
+      exactMessages: usage ? intOrZero(usage.messages) : 0,
+      usageQuota: usage ? usage.quota : null,
+      ctxWindow: usage ? intOrZero(usage.window) : 0
     };
   };
+
+  function intOrZero(value) {
+    var n = parseInt(value || 0, 10);
+    return n > 0 ? n : 0;
+  }
 })();
 """
 
@@ -478,6 +715,17 @@ class SessionRuntime(QObject):
         script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
         script.setRunsOnSubFrames(False)
         self.profile.scripts().insert(script)
+
+        # Each profile gets a stable, different browser identity + device id.
+        self.fingerprint = load_fingerprint(self.dir, session_id)
+        host = QUrl(settings.domain).host() or "chat.deepseek.com"
+        fp_script = QWebEngineScript()
+        fp_script.setName("dsm-fingerprint")
+        fp_script.setSourceCode(fingerprint_script(self.fingerprint, host))
+        fp_script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+        fp_script.setWorldId(QWebEngineScript.ScriptWorldId.MainWorld)
+        fp_script.setRunsOnSubFrames(False)
+        self.profile.scripts().insert(fp_script)
 
     def _on_download(self, item) -> None:
         try:

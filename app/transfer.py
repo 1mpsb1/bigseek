@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import json
+import random
 import time
 
-from PyQt6.QtCore import QObject, QTimer, QUrl, pyqtSignal
+from PyQt6.QtCore import QObject, QPoint, QTimer, QUrl, Qt, pyqtSignal
+from PyQt6.QtTest import QTest
 
+from .humanize import human_click, human_key, typing_chunks, typing_delay
 from .prompts import SUMMARY_PLACEHOLDER
 
 # ---------------------------------------------------------------------------
@@ -81,6 +84,70 @@ DRIVER_JS = r"""
       try { ok = document.execCommand("insertText", false, text); } catch (e) {}
       if (!ok) {
         el.textContent = text;
+        try {
+          el.dispatchEvent(new InputEvent("input", {
+            bubbles: true, inputType: "insertText", data: text
+          }));
+        } catch (e) {
+          el.dispatchEvent(new Event("input", { bubbles: true }));
+        }
+      }
+    }
+    return true;
+  };
+
+  // Human-like typing helpers. The Qt side drives these with randomised
+  // pauses so text grows progressively instead of appearing in one shot.
+  BS.composerRect = function () {
+    var el = composer();
+    if (!el) { return null; }
+    var r = el.getBoundingClientRect();
+    if (r.width < 12 || r.height < 8) { return null; }
+    return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+  };
+
+  BS.clearComposer = function () {
+    var el = composer();
+    if (!el) { return false; }
+    try { el.focus(); } catch (e) {}
+    if (el.tagName === "TEXTAREA") {
+      var proto = Object.getPrototypeOf(el);
+      var desc = Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && desc.set) { desc.set.call(el, ""); } else { el.value = ""; }
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    } else {
+      el.textContent = "";
+      try {
+        el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "deleteContentBackward" }));
+      } catch (e) {
+        el.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+    }
+    return true;
+  };
+
+  BS.insertChunk = function (text) {
+    var el = composer();
+    if (!el) { return false; }
+    try { el.focus(); } catch (e) {}
+    if (el.tagName === "TEXTAREA") {
+      var proto = Object.getPrototypeOf(el);
+      var desc = Object.getOwnPropertyDescriptor(proto, "value");
+      var val = String(el.value || "") + text;
+      if (desc && desc.set) { desc.set.call(el, val); } else { el.value = val; }
+      try { el.selectionStart = el.selectionEnd = val.length; } catch (e) {}
+      el.dispatchEvent(new Event("input", { bubbles: true }));
+    } else {
+      var sel = window.getSelection();
+      var range = document.createRange();
+      range.selectNodeContents(el);
+      range.collapse(false);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      var ok = false;
+      try { ok = document.execCommand("insertText", false, text); } catch (e) {}
+      if (!ok) {
+        el.appendChild(document.createTextNode(text));
         try {
           el.dispatchEvent(new InputEvent("input", {
             bubbles: true, inputType: "insertText", data: text
@@ -346,7 +413,7 @@ DRIVER_JS = r"""
 
 COMPOSER_TIMEOUT_MS = 45000
 REPLY_TIMEOUT_S = 300.0
-SEND_CHECK_MS = 1400
+SEND_CHECK_MS = 2600
 
 
 def _js(value: str) -> str:
@@ -543,24 +610,160 @@ class AutoTransfer(QObject):
         def got_state(state) -> None:
             if isinstance(state, dict):
                 self._send_baseline = int(state.get("len") or 0)
-
-            def injected(ok) -> None:
-                if not ok:
-                    return self._fail("Не удалось вставить текст в поле ввода.")
-                self._after(350, lambda: self._enter_first(page, text, sid, 0, on_sent))
-
-            page.runJavaScript(DRIVER_JS + f"; window.__bs.setText({_js(text)})", injected)
+            self._after(
+                random.randint(80, 220), lambda: self._send_click(sid, text, on_sent)
+            )
 
         page.runJavaScript(DRIVER_JS + "; window.__bs.state()", got_state)
 
-    def _enter_first(self, page, text: str, sid: str, attempt: int, on_sent) -> None:
-        # Enter is the least invasive way to submit in chat UIs.
-        page.runJavaScript(DRIVER_JS + "; window.__bs.pressEnter()", lambda _r: None)
-        self._after(SEND_CHECK_MS, lambda: self._verify_sent(page, text, sid, attempt, on_sent))
-
-    def _verify_sent(self, page, text: str, sid: str, attempt: int, on_sent) -> None:
+    def _send_click(self, sid: str, text: str, on_sent) -> None:
         if self._done or self._cancelled:
             return
+        page = self._page(sid)
+        if page is None:
+            return self._fail("Сессия закрыта.")
+
+        def got(pos) -> None:
+            if self._done or self._cancelled:
+                return
+            view = self.window.views.get(sid)
+            if not isinstance(pos, dict) or view is None:
+                return self._send_fallback(sid, text, on_sent)
+            zoom = 1.0
+            try:
+                zoom = max(0.5, min(2.5, float(view.zoomFactor() or 1.0)))
+            except Exception:
+                pass
+            point = QPoint(
+                int(round(float(pos.get("x") or 0) * zoom)),
+                int(round(float(pos.get("y") or 0) * zoom)),
+            )
+            widget = view.focusProxy() or view
+
+            def click() -> None:
+                if self._done or self._cancelled:
+                    return
+
+                def clicked() -> None:
+                    self._after(
+                        random.randint(180, 420),
+                        lambda: self._send_clear(sid, text, on_sent),
+                    )
+
+                human_click(
+                    widget,
+                    point,
+                    done=clicked,
+                    alive=lambda: not (self._done or self._cancelled),
+                )
+
+            self._after(random.randint(70, 210), click)
+
+        page.runJavaScript(
+            DRIVER_JS
+            + "; window.__bs.composerRect ? window.__bs.composerRect() : null",
+            got,
+        )
+
+    def _send_fallback(self, sid: str, text: str, on_sent) -> None:
+        page = self._page(sid)
+        if page is None:
+            return self._fail("Сессия закрыта.")
+
+        def injected(ok) -> None:
+            if not ok:
+                return self._fail("Не удалось вставить текст в поле ввода.")
+            self._after(
+                random.randint(300, 700),
+                lambda: self._enter_first(sid, text, 0, on_sent),
+            )
+
+        page.runJavaScript(
+            DRIVER_JS + f"; window.__bs.setText({_js(text)})", injected
+        )
+
+    def _send_clear(self, sid: str, text: str, on_sent) -> None:
+        if self._done or self._cancelled:
+            return
+        page = self._page(sid)
+        if page is None:
+            return self._fail("Сессия закрыта.")
+
+        def cleared(_ok) -> None:
+            if self._done or self._cancelled:
+                return
+            chunks = typing_chunks(text)
+            if not chunks:
+                return self._enter_first(sid, text, 0, on_sent)
+            self._after(
+                random.randint(120, 300),
+                lambda: self._send_type(sid, text, on_sent, chunks, 0),
+            )
+
+        page.runJavaScript(
+            DRIVER_JS
+            + "; window.__bs.clearComposer ? window.__bs.clearComposer() : false",
+            cleared,
+        )
+
+    def _send_type(self, sid: str, text: str, on_sent, chunks, index: int) -> None:
+        if self._done or self._cancelled:
+            return
+        page = self._page(sid)
+        if page is None:
+            return self._fail("Сессия закрыта.")
+
+        def inserted(ok) -> None:
+            if self._done or self._cancelled:
+                return
+            if not ok:
+                return self._fail("Не удалось ввести текст в поле ввода.")
+            if index + 1 >= len(chunks):
+                self._after(
+                    random.randint(320, 760),
+                    lambda: self._enter_first(sid, text, 0, on_sent),
+                )
+                return
+            self._after(
+                typing_delay(index, chunks[index], len(chunks)),
+                lambda: self._send_type(sid, text, on_sent, chunks, index + 1),
+            )
+
+        page.runJavaScript(
+            DRIVER_JS + f"; window.__bs.insertChunk({_js(chunks[index])})", inserted
+        )
+
+    def _enter_first(self, sid: str, text: str, attempt: int, on_sent) -> None:
+        if self._done or self._cancelled:
+            return
+        page = self._page(sid)
+        if page is None:
+            return self._fail("Сессия закрыта.")
+        if attempt == 0:
+            view = self.window.views.get(sid)
+            widget = (view.focusProxy() or view) if view is not None else None
+            if widget is not None:
+                human_key(
+                    widget,
+                    Qt.Key.Key_Return,
+                    alive=lambda: not (self._done or self._cancelled),
+                )
+            else:
+                page.runJavaScript(
+                    DRIVER_JS + "; window.__bs.pressEnter()", lambda _r: None
+                )
+        else:
+            page.runJavaScript(DRIVER_JS + "; window.__bs.clickSend()", lambda _r: None)
+        self._after(
+            SEND_CHECK_MS, lambda: self._verify_sent(sid, text, attempt, on_sent)
+        )
+
+    def _verify_sent(self, sid: str, text: str, attempt: int, on_sent) -> None:
+        if self._done or self._cancelled:
+            return
+        page = self._page(sid)
+        if page is None:
+            return self._fail("Сессия закрыта.")
 
         def got(state) -> None:
             if self._done or self._cancelled:
@@ -574,7 +777,7 @@ class AutoTransfer(QObject):
             if attempt == 0:
                 # Enter did not submit - try clicking the send control.
                 page.runJavaScript(DRIVER_JS + "; window.__bs.clickSend()", lambda _r: None)
-                self._after(SEND_CHECK_MS, lambda: self._verify_sent(page, text, sid, 1, on_sent))
+                self._after(SEND_CHECK_MS, lambda: self._verify_sent(sid, text, 1, on_sent))
                 return
             self._fail(
                 "Не удалось отправить сообщение: поле ввода не очистилось. "

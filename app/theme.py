@@ -7,6 +7,7 @@ from PyQt6.QtGui import QColor, QPainter, QPalette, QPen, QPixmap, QPolygonF
 from PyQt6.QtWidgets import QApplication
 
 from .config import data_root
+from .palette import SESSION_COLORS
 
 # AMOLED-friendly monochrome palette: pure black, white text, gray shades.
 BG = "#000000"
@@ -50,6 +51,10 @@ QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
 QLabel#brand { font-size: 17px; font-weight: 800; color: #ffffff; letter-spacing: 0.6px; }
 QLabel#brandSub { color: #6f6f6f; font-size: 11px; letter-spacing: 0.4px; }
 QLabel#sectionHint { color: #6f6f6f; font-size: 11px; }
+QLabel#apiWarning {
+    color: #f0d9a6; background: #1d180c; border: 1px solid #4a3b14;
+    border-radius: 8px; padding: 8px 10px; font-size: 11px;
+}
 QLabel#placeholder { color: #6f6f6f; font-size: 15px; }
 QLabel#bannerText { color: #d6d6d6; }
 QLabel#bannerTitle { color: #ffffff; font-weight: 700; }
@@ -167,6 +172,48 @@ QStatusBar::item { border: none; }
 """
 
 
+def _mix(color: str, other: str, amount: float) -> str:
+    """Blend two hex colours; amount=0 keeps ``color``, 1 gives ``other``."""
+    a = QColor(color)
+    b = QColor(other)
+    amount = max(0.0, min(1.0, float(amount)))
+    return QColor(
+        int(round(a.red() + (b.red() - a.red()) * amount)),
+        int(round(a.green() + (b.green() - a.green()) * amount)),
+        int(round(a.blue() + (b.blue() - a.blue()) * amount)),
+    ).name()
+
+
+def session_color_qss() -> str:
+    """QSS rules for every session colour label."""
+    blocks = []
+    for key, _label, hexv in SESSION_COLORS:
+        if not key or not hexv:
+            continue
+        background = _mix(hexv, "#000000", 0.88)
+        hover = _mix(hexv, "#000000", 0.83)
+        active = _mix(hexv, "#000000", 0.78)
+        border = _mix(hexv, "#000000", 0.55)
+        name = _mix(hexv, "#ffffff", 0.18)
+        sub = _mix(hexv, "#000000", 0.32)
+        blocks.append(
+            f'QFrame#sessionCard[color="{key}"] {{ background: {background}; '
+            f"border-color: {border}; }}\n"
+            f'QFrame#sessionCard[color="{key}"]:hover {{ background: {hover}; '
+            f"border-color: {_mix(hexv, '#000000', 0.40)}; }}\n"
+            f'QFrame#sessionCard[color="{key}"][active="true"] {{ '
+            f"background: {active}; border-color: {name}; "
+            f"border-left: 4px solid {name}; }}\n"
+            f'QLabel#cardName[color="{key}"] {{ color: {name}; }}\n'
+            f'QLabel#cardSub[color="{key}"] {{ color: {sub}; }}\n'
+            # A blocked session must stay an unmistakable red alert.
+            f'QFrame#sessionCard[color="{key}"][state="blocked"] {{ '
+            f"background: #1a0b0b; border: 2px solid #ff4d4d; }}\n"
+        )
+    return "".join(blocks)
+
+
+
 def _assets_dir() -> Path:
     folder = data_root() / "assets"
     folder.mkdir(parents=True, exist_ok=True)
@@ -215,4 +262,5 @@ def apply_theme(app: QApplication) -> None:
         _write_chevrons(assets)
     except Exception:
         pass
-    app.setStyleSheet(QSS.replace("__ASSETS__", str(assets).replace("\\", "/")))
+    stylesheet = QSS + session_color_qss()
+    app.setStyleSheet(stylesheet.replace("__ASSETS__", str(assets).replace("\\", "/")))

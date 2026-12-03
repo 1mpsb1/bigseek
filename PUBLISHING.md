@@ -37,10 +37,10 @@ GitHub не принимает файлы больше 100 МБ, а папка `
 ### Вариант Б — git в командной строке
 
 ```bat
-cd C:\Users\vitaliy\Documents\Default Project\BigSeek-Desktop
+cd C:\путь\к\BigSeek-Desktop
 git init
 git add .
-git commit -m "BigSeek 1.2.5"
+git commit -m "BigSeek 1.4.7"
 git branch -M main
 git remote add origin https://github.com/1mpsb1/bigseek.git
 git push -u origin main
@@ -54,7 +54,7 @@ git status
 
 В списке не должно быть `dist`, `build`, `release`, `data`, `__pycache__`.
 
-## 3. Выложить готовый релиз 1.2.5
+## 3. Выложить готовый релиз 1.4.7
 
 Соберите файлы (если ещё не собраны):
 
@@ -64,15 +64,15 @@ release.bat
 
 В папке `release` появятся:
 
-- `BigSeek-Desktop-1.2.5-setup.exe`
-- `BigSeek-Desktop-1.2.5-portable.zip`
-- `BigSeek-Android-1.0.4.apk`
+- `BigSeek-Desktop-1.4.7-setup.exe`
+- `BigSeek-Desktop-1.4.7-portable.zip`
+- `BigSeek-Android-1.4.7.apk`
 - `SHA256SUMS.txt`, `SHA256SUMS-android.txt`
 
 На GitHub: **Releases → Draft a new release** →
 
-1. **Choose a tag** → впишите `v1.2.5` → **Create new tag on publish**.
-2. Заголовок: `BigSeek 1.2.5`.
+1. **Choose a tag** → впишите `v1.4.7` → **Create new tag on publish**.
+2. Заголовок: `BigSeek 1.4.7`.
 3. Прикрепите файлы из `release` (перетащите в поле «Attach binaries»).
 4. Опубликуйте.
 
@@ -90,8 +90,8 @@ Workflow `.github/workflows/build.yml` уже настроен:
 То есть в следующий раз достаточно:
 
 ```bat
-git tag v1.2.5
-git push origin v1.2.5
+git tag v1.4.7
+git push origin v1.4.7
 ```
 
 Версию в `version.txt` желательно обновить заранее (тег её переопределяет, но так

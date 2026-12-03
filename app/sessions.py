@@ -8,6 +8,8 @@ from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime
 from pathlib import Path
 
+from .palette import normalize_color
+
 STATE_OK = "ok"
 STATE_WARN = "warn"
 STATE_LIMITED = "limited"
@@ -64,7 +66,17 @@ class Session:
     # window stops growing once it slides; remembering every row makes the
     # counter grow with each new message.
     context_items: dict[str, dict[str, int]] = field(default_factory=dict)
+    # Exact token counters read from the site's IndexedDB (per chat). When a
+    # chat has exact data the character estimate is ignored for it.
+    context_exact: dict[str, int] = field(default_factory=dict)
+    # Last "Quota used" breakdown (cache hit / miss / output / USD / percent).
+    context_quota: dict[str, dict] = field(default_factory=dict)
+    # Context window advertised by the site's model config, in tokens.
+    context_window: int = 0
+    context_base_tokens: int = 0
     context_chat: str = ""
+    # Ableton-style color label ("", "red", "orange", ...). Empty means none.
+    color: str = ""
 
     def measure_context(
         self,
@@ -72,6 +84,9 @@ class Session:
         tokens: int = 0,
         chat_key: str = "",
         items: dict | None = None,
+        exact_tokens: int = 0,
+        quota: dict | None = None,
+        context_window: int = 0,
     ) -> bool:
         """Remember the biggest volume seen for every chat and sum them up.
 
@@ -97,6 +112,7 @@ class Session:
             return False
 
         before = int(self.context_chars or 0)
+        before_tokens = int(self.context_tokens or 0)
 
         chats = dict(self.context_chats or {})
         if not chats and int(self.context_chars or 0) > 0:
@@ -112,6 +128,10 @@ class Session:
             chats[key] = max(pending, int(chats.get(key, 0)))
 
         chats[key] = max(int(chats.get(key, 0)), chars)
+
+        exact = dict(self.context_exact or {})
+        if key and int(exact_tokens or 0) > 0:
+            exact[key] = max(int(exact.get(key, 0)), int(exact_tokens))
 
         # Rows seen so far in this chat. A row only ever grows (streaming,
         # expanding a reasoning block), so keeping the maximum is enough.
@@ -138,13 +158,39 @@ class Session:
             smallest = min(candidates, key=lambda k: chats[k])
             moved = int(chats.pop(smallest, 0))
             chats["~"] = int(chats.get("~", 0)) + moved
+            moved_exact = int(exact.pop(smallest, 0))
+            if moved_exact:
+                exact["~"] = int(exact.get("~", 0)) + moved_exact
 
         self.context_chats = chats
+        self.context_exact = exact
         self.context_chars = sum(int(v) for v in chats.values())
-        self.context_tokens = max(0, int(round(self.context_chars / 2.5)))
+
+        # Prefer the site's exact counters for every chat that has them; fall
+        # back to the character estimate for chats that were never opened in
+        # this version. The archive bucket keeps the larger of the two.
+        total_tokens = 0
+        for chat in set(chats) | set(exact):
+            exact_value = int(exact.get(chat, 0) or 0)
+            estimate = int(round(int(chats.get(chat, 0) or 0) / 2.5))
+            if chat == "~":
+                total_tokens += max(exact_value, estimate)
+            elif exact_value > 0:
+                total_tokens += exact_value
+            else:
+                total_tokens += estimate
+        self.context_tokens = max(0, total_tokens)
         self.context_chat = key
         self.context_at = time.time()
-        return self.context_chars != before or key != previous
+        if int(context_window or 0) > 0:
+            self.context_window = int(context_window)
+        if isinstance(quota, dict) and key:
+            self.context_quota[key] = dict(quota)
+        return (
+            self.context_chars != before
+            or self.context_tokens != before_tokens
+            or key != previous
+        )
 
     @property
     def used_context_chars(self) -> int:
@@ -153,15 +199,22 @@ class Session:
 
     @property
     def used_context_tokens(self) -> int:
-        """Estimated tokens added since the last token-counter reset."""
-        chars = self.used_context_chars
-        if chars <= 0:
-            return 0
-        return max(1, int(round(chars / 2.5)))
+        """Exact tokens added since the last token-counter reset."""
+        base = int(self.context_base_tokens or 0)
+        if base <= 0 and int(self.context_base_chars or 0) > 0:
+            base = int(round(int(self.context_base_chars or 0) / 2.5))
+        used = int(self.context_tokens or 0) - base
+        return max(0, used)
+
+    @property
+    def effective_context_limit(self) -> int:
+        """The site's own context window when known, otherwise 0."""
+        return max(0, int(self.context_window or 0))
 
     def reset_context(self) -> None:
         """Zero the token counter, keeping the already measured volume as a base."""
         self.context_base_chars = max(0, int(self.context_chars or 0))
+        self.context_base_tokens = max(0, int(self.context_tokens or 0))
         self.context_reset_at = time.time()
 
     def roll_day(self) -> bool:
@@ -192,7 +245,9 @@ class Session:
     @classmethod
     def from_dict(cls, data: dict) -> "Session":
         known = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in data.items() if k in known})
+        session = cls(**{k: v for k, v in data.items() if k in known})
+        session.color = normalize_color(session.color)
+        return session
 
 
 class SessionStore:
