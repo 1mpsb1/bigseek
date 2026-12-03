@@ -16,6 +16,8 @@ public final class Prefs {
     public int autoTransferPercent = 90;
     public boolean loadLastSession = false;
     public boolean loadAllSessions = false;
+    public boolean sortByColor = false;
+    public boolean festive = true;
     public String lastSessionId = "";
 
     public static Prefs load(Context c) {
@@ -32,6 +34,8 @@ public final class Prefs {
         prefs.autoTransferPercent = Math.max(30, Math.min(99, p.getInt("autoTransferPercent", 90)));
         prefs.loadLastSession = p.getBoolean("loadLastSession", false);
         prefs.loadAllSessions = p.getBoolean("loadAllSessions", false);
+        prefs.sortByColor = p.getBoolean("sortByColor", false);
+        prefs.festive = p.getBoolean("festive", true);
         prefs.lastSessionId = p.getString("lastSessionId", "");
         return prefs;
     }
@@ -49,6 +53,8 @@ public final class Prefs {
                 .putInt("autoTransferPercent", autoTransferPercent)
                 .putBoolean("loadLastSession", loadLastSession)
                 .putBoolean("loadAllSessions", loadAllSessions)
+                .putBoolean("sortByColor", sortByColor)
+                .putBoolean("festive", festive)
                 .putString("lastSessionId", lastSessionId)
                 .apply();
     }

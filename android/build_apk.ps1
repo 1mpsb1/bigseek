@@ -21,8 +21,8 @@ $ErrorActionPreference = "Stop"
 $root = $PSScriptRoot
 $app = Join-Path $root "app"
 $build = Join-Path $root "build"
-$versionName = "1.0.4"
-$versionCode = "5"
+$versionName = "1.4.7"
+$versionCode = "6"
 
 function Find-Sdk {
     foreach ($candidate in @($env:ANDROID_SDK_ROOT, $env:ANDROID_HOME,
@@ -165,7 +165,6 @@ if ($Install -or $Launch) {
     $adbPath = $Adb
     if (-not $adbPath) {
         $candidates = @(
-            "C:\Users\vitaliy\Downloads\platform-tools-latest-windows\platform-tools\adb.exe",
             (Join-Path $sdk "platform-tools\adb.exe"),
             $env:ADB
         )

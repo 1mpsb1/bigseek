@@ -176,19 +176,103 @@
     return "";
   }
 
-  window.__bsmScan = function () {
+  // ------------------------------------------------------------- exact usage
+  // The site keeps the exact token accounting in IndexedDB
+  // ("deepseek-chat" -> "history-message"). accumulated_token_usage is the
+  // context size after a message; the model config gives the window size.
+  function siteWindow() {
+    try {
+      var raw = localStorage.getItem("__ds_remote_feature_store_model") || "";
+      var store = JSON.parse(raw);
+      var models = (((store || {}).entries || {}).model_configs || {}).value || [];
+      var pick = null;
+      for (var i = 0; i < models.length; i++) {
+        if (models[i] && models[i].is_default) { pick = models[i]; break; }
+      }
+      if (!pick && models.length) { pick = models[0]; }
+      var chars = pick ? parseInt(pick.input_character_limit || 0, 10) : 0;
+      if (chars > 0) { return Math.round(chars / 2.5); }
+    } catch (e) {}
+    return 0;
+  }
+
+  function readUsage(force) {
+    var key = chatKey();
+    var now = Date.now();
+    if (!key) { return; }
+    if (st.usageBusy) {
+      if (now - (st.usageBusyAt || 0) < 2000) { return; }
+      st.usageBusy = false;
+    }
+    if (!force && st.usage && st.usage.key === key && now - st.usage.at < 3500) { return; }
+    st.usageBusy = true;
+    st.usageBusyAt = now;
+    var token = (st.usageToken || 0) + 1;
+    st.usageToken = token;
+    var finish = function (data) {
+      if (st.usageToken !== token) { return; }
+      st.usageBusy = false;
+      st.usageBusyAt = 0;
+      st.usage = { key: key, at: Date.now(), data: data };
+    };
+    var fail = function () {
+      if (st.usageToken !== token) { return; }
+      st.usageBusy = false;
+      st.usageBusyAt = 0;
+    };
+    try {
+      var open = indexedDB.open("deepseek-chat");
+      open.onerror = fail;
+      open.onsuccess = function () {
+        var db = open.result;
+        try {
+          if (!db.objectStoreNames.contains("history-message")) {
+            db.close();
+            return fail();
+          }
+          var tx = db.transaction("history-message", "readonly");
+          var req = tx.objectStore("history-message").get(key);
+          req.onerror = fail;
+          req.onsuccess = function () {
+            var rec = req.result;
+            try { db.close(); } catch (e) {}
+            var msgs = (rec && rec.data && rec.data.chat_messages) || [];
+            var maxAcc = 0;
+            for (var i = 0; i < msgs.length; i++) {
+              var acc = parseInt((msgs[i] || {}).accumulated_token_usage || 0, 10) || 0;
+              if (acc > maxAcc) { maxAcc = acc; }
+            }
+            finish({ tokens: maxAcc, messages: msgs.length });
+          };
+        } catch (e) {
+          try { db.close(); } catch (x) {}
+          fail();
+        }
+      };
+    } catch (e) {
+      fail();
+    }
+  }
+
+  window.__bsmScan = function (force) {
     var body = (document.body && document.body.innerText) || "";
     try { scanText(body.slice(-4000)); } catch (e) {}
+    try { readUsage(!!force); } catch (e) {}
     var vol = { chars: 0, messages: 0, tokens: 0, measured: false };
     try { vol = volume(); } catch (e) {}
+    var key = chatKey();
+    var exact = (st.usage && st.usage.key === key && st.usage.data) || null;
+    var window0 = siteWindow();
     return {
       url: location.href,
-      chat: chatKey(),
+      chat: key,
       chars: vol.chars,
-      tokens: vol.tokens,
+      tokens: exact && exact.tokens > 0 ? exact.tokens : vol.tokens,
+      exactTokens: exact ? exact.tokens : 0,
+      window: window0,
       messages: vol.messages,
       items: vol.items || {},
-      measured: !!vol.measured,
+      measured: !!vol.measured || !!(exact && exact.tokens > 0),
       phrase: st.phrase,
       phraseAt: st.phraseAt,
       resetAt: st.resetAt,

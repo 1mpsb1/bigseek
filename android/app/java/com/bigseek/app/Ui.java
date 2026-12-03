@@ -13,12 +13,25 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.text.SimpleDateFormat;
+import java.util.Comparator;
 import java.util.Date;
 import java.util.Locale;
 import java.util.zip.CRC32;
 
 /** Small helpers shared by the screens. */
 public final class Ui {
+    public static final String[] COLOR_KEYS = {
+            "", "red", "orange", "yellow", "green", "cyan", "blue", "purple", "pink"
+    };
+    public static final String[] COLOR_LABELS = {
+            "Нету", "Красный", "Оранжевый", "Жёлтый", "Зелёный",
+            "Голубой", "Синий", "Фиолетовый", "Розовый"
+    };
+    private static final String[] COLOR_VALUES = {
+            "", "#ff5a5a", "#ff9d3d", "#ffe066", "#54e08a",
+            "#4fd3e8", "#5b87ff", "#b07cff", "#ff7ac8"
+    };
+
     private static final int[] AVATAR_COLORS = {
             0xFFFFFFFF, 0xFFDCDCDC, 0xFFC2C2C2, 0xFFA8A8A8,
             0xFFEFEFEF, 0xFFCFCFCF, 0xFFB5B5B5, 0xFFE6E6E6
@@ -107,7 +120,7 @@ public final class Ui {
                 return "limited";
             }
         }
-        int limit = prefs.contextLimit;
+        int limit = contextLimit(session, prefs);
         if (limit > 0) {
             long warnAt = Math.round(limit * (prefs.warnPercent / 100.0));
             if (session.usedTokens() >= warnAt) {
@@ -147,6 +160,7 @@ public final class Ui {
         session.statusAt = now;
         session.limitResetAt = 0;
         session.contextBaseChars = session.contextChars;
+        session.contextBaseTokens = (int) Math.max(0, session.contextTokens);
         session.contextResetAt = now;
         session.usageCount = 0;
         session.usageDate = Store.today();
@@ -170,6 +184,69 @@ public final class Ui {
         CRC32 crc = new CRC32();
         crc.update(id.getBytes(java.nio.charset.StandardCharsets.UTF_8));
         return AVATAR_COLORS[(int) (crc.getValue() % AVATAR_COLORS.length)];
+    }
+
+    /** The context window advertised by the site, or the manual setting. */
+    public static int contextLimit(Store.Session session, Prefs prefs) {
+        if (session != null && session.contextWindow > 0) {
+            return session.contextWindow;
+        }
+        return prefs == null ? 0 : prefs.contextLimit;
+    }
+
+    public static String normalizeColor(String value) {
+        String key = value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+        for (String known : COLOR_KEYS) {
+            if (known.equals(key)) {
+                return key;
+            }
+        }
+        return "";
+    }
+
+    public static String colorLabel(String key) {
+        String normalized = normalizeColor(key);
+        for (int i = 0; i < COLOR_KEYS.length; i++) {
+            if (COLOR_KEYS[i].equals(normalized)) {
+                return COLOR_LABELS[i];
+            }
+        }
+        return COLOR_LABELS[0];
+    }
+
+    /** Parsed colour for a known key, or 0 when the session has no colour. */
+    public static int colorValue(String key) {
+        String normalized = normalizeColor(key);
+        for (int i = 0; i < COLOR_KEYS.length; i++) {
+            if (COLOR_KEYS[i].equals(normalized) && !COLOR_VALUES[i].isEmpty()) {
+                return Color.parseColor(COLOR_VALUES[i]);
+            }
+        }
+        return 0;
+    }
+
+    public static int colorRank(String key) {
+        String normalized = normalizeColor(key);
+        for (int i = 0; i < COLOR_KEYS.length; i++) {
+            if (COLOR_KEYS[i].equals(normalized)) {
+                return i;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * Session order: normal slot order, or colour groups (unlabelled first)
+     * when the user asked for it. Slot order breaks ties so it stays stable.
+     */
+    public static Comparator<Store.Session> sessionOrder(Prefs prefs) {
+        if (prefs != null && prefs.sortByColor) {
+            return (a, b) -> {
+                int byColor = Integer.compare(colorRank(a.color), colorRank(b.color));
+                return byColor != 0 ? byColor : Integer.compare(a.slot, b.slot);
+            };
+        }
+        return (a, b) -> Integer.compare(a.slot, b.slot);
     }
 
     public static GradientDrawable circle(int color) {

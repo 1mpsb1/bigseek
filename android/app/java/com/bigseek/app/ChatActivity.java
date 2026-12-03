@@ -302,7 +302,8 @@ public abstract class ChatActivity extends Activity {
         titleView.setText(session.name);
         chip = findViewById(R.id.chip);
         int chipWidth = (int) Math.ceil(chip.getPaint().measureText(
-                String.valueOf(prefs.contextLimit) + "0/" + Ui.humanTokens(prefs.contextLimit)))
+                String.valueOf(Ui.contextLimit(session, prefs)) + "0/"
+                        + Ui.humanTokens(Ui.contextLimit(session, prefs))))
                 + Ui.dp(this, 24);
         chip.setMinWidth(chipWidth);
         chip.setMaxWidth(chipWidth);
@@ -505,7 +506,9 @@ public abstract class ChatActivity extends Activity {
             // The chat is virtualised, so every rendered row is remembered by
             // its key; otherwise the counter freezes when the window slides.
             session.measureContext(chars, Ui.chatKey(result.optString("url", "")),
-                    result.optJSONObject("items"));
+                    result.optJSONObject("items"),
+                    result.optLong("exactTokens", 0),
+                    result.optInt("window", 0));
             int messages = result.optInt("messages", 0);
             if (messages > session.usageCount) {
                 session.usageCount = messages;
@@ -538,7 +541,7 @@ public abstract class ChatActivity extends Activity {
         }
         String state = Ui.effectiveState(session, prefs);
         String used = session.measured() ? Ui.group(session.usedTokens()) : "—";
-        chip.setText(used + "/" + Ui.humanTokens(prefs.contextLimit));
+        chip.setText(used + "/" + Ui.humanTokens(Ui.contextLimit(session, prefs)));
         if ("blocked".equals(state)) {
             chip.setBackgroundResource(R.drawable.bg_pill_danger);
             chip.setTextColor(Color.BLACK);
@@ -564,7 +567,7 @@ public abstract class ChatActivity extends Activity {
         }
         banner.setBackgroundResource("blocked".equals(state)
                 ? R.drawable.bg_banner_danger : R.drawable.bg_banner);
-        String limit = Ui.humanTokens(prefs.contextLimit);
+        String limit = Ui.humanTokens(Ui.contextLimit(session, prefs));
         String resetHint = Ui.resetHint(session.limitResetAt);
         switch (state) {
             case "blocked":
@@ -739,7 +742,7 @@ public abstract class ChatActivity extends Activity {
         if (!prefs.autoTransfer || transferRunning || autoTransferDone || session == null) {
             return;
         }
-        int limit = prefs.contextLimit;
+        int limit = Ui.contextLimit(session, prefs);
         int percent = Math.max(1, Math.min(99, prefs.autoTransferPercent));
         if (limit <= 0 || session.usedTokens() < Math.round(limit * (percent / 100.0))) {
             return;
@@ -846,7 +849,7 @@ public abstract class ChatActivity extends Activity {
         banner.setVisibility(View.VISIBLE);
 
         String compact = Prompts.compaction(session.name, session.usedTokens(),
-                prefs.contextLimit, Ui.dateRu());
+                Ui.contextLimit(session, prefs), Ui.dateRu());
 
         evaluate("JSON.stringify(window.__bs.state())", raw -> {
             JSONObject state = parseJson(raw);
@@ -964,7 +967,7 @@ public abstract class ChatActivity extends Activity {
         bannerText.setText("Извлекаю конспект из ответа…");
         String anchor = "";
         String compact = Prompts.compaction(session.name, session.usedTokens(),
-                prefs.contextLimit, Ui.dateRu());
+                Ui.contextLimit(session, prefs), Ui.dateRu());
         String[] lines = compact.trim().split("\n");
         for (int i = lines.length - 1; i >= 0; i--) {
             if (!lines[i].trim().isEmpty()) {

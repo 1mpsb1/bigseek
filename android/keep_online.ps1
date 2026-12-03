@@ -1,7 +1,7 @@
 # Re-enables Wi-Fi if the phone lost the saved TP-Link_FE48_repeater network.
 # The network is already saved in Android, so toggling Wi-Fi reconnects it.
 param(
-    [string]$Adb = "C:\Users\vitaliy\Downloads\platform-tools-latest-windows\platform-tools\adb.exe"
+    [string]$Adb = $env:ADB
 )
 
 if (-not (Test-Path $Adb)) {

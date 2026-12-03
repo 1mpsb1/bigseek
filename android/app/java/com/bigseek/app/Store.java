@@ -41,6 +41,12 @@ public final class Store {
          * stops growing; remembering every row keeps the counter honest.
          */
         public String contextItems = "{}";
+        /** Exact token counters read from the site's IndexedDB, per chat id. */
+        public String contextExact = "{}";
+        public int contextBaseTokens = 0;
+        /** Context window advertised by the site's model config, in tokens. */
+        public int contextWindow = 0;
+        public String color = "";
         public String contextChat = "";
         public int usageCount = 0;
         public String usageDate = "";
@@ -57,8 +63,9 @@ public final class Store {
          * re-render or switching to another chat is not a reason to reset it.
          * Returns true when the stored total changed.
          */
-        public boolean measureContext(long chars, String key, JSONObject items) {
-            if (chars <= 0) {
+        public boolean measureContext(long chars, String key, JSONObject items,
+                                      long exactTokens, int window) {
+            if (chars <= 0 && exactTokens <= 0) {
                 return false;
             }
             key = key == null ? "" : key.trim();
@@ -70,6 +77,7 @@ public final class Store {
                 return false;
             }
             long before = contextChars;
+            long beforeTokens = contextTokens;
 
             JSONObject chats;
             try {
@@ -96,6 +104,25 @@ public final class Store {
                 chats.remove("");
                 try {
                     chats.put(key, Math.max(pending, chats.optLong(key, 0)));
+                } catch (Exception ignored) {
+                }
+            }
+
+            JSONObject exact;
+            try {
+                exact = new JSONObject(contextExact == null || contextExact.isEmpty()
+                        ? "{}" : contextExact);
+            } catch (Exception e) {
+                exact = new JSONObject();
+            }
+
+            // The site reports the exact context size in IndexedDB. Move a
+            // value measured on the home screen to the first real chat id too.
+            if (previous.isEmpty() && !key.isEmpty() && exact.has("")) {
+                long pendingExact = exact.optLong("", 0);
+                exact.remove("");
+                try {
+                    exact.put(key, Math.max(pendingExact, exact.optLong(key, 0)));
                 } catch (Exception ignored) {
                 }
             }
@@ -180,6 +207,21 @@ public final class Store {
                     chats.put("~", chats.optLong("~", 0) + moved);
                 } catch (Exception ignored) {
                 }
+                long movedExact = exact.optLong(smallest, 0);
+                if (movedExact > 0) {
+                    exact.remove(smallest);
+                    try {
+                        exact.put("~", exact.optLong("~", 0) + movedExact);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+
+            if (!key.isEmpty() && exactTokens > 0) {
+                try {
+                    exact.put(key, Math.max(exact.optLong(key, 0), exactTokens));
+                } catch (Exception ignored) {
+                }
             }
 
             long total = 0;
@@ -187,23 +229,53 @@ public final class Store {
             while (it.hasNext()) {
                 total += chats.optLong(it.next(), 0);
             }
+
+            // Prefer the site's exact counters for every chat that has them;
+            // fall back to the character estimate for chats never opened in
+            // this version. The archive bucket keeps the larger of the two.
+            java.util.Set<String> allChats = new java.util.HashSet<>();
+            java.util.Iterator<String> ci = chats.keys();
+            while (ci.hasNext()) {
+                allChats.add(ci.next());
+            }
+            java.util.Iterator<String> ei = exact.keys();
+            while (ei.hasNext()) {
+                allChats.add(ei.next());
+            }
+            long totalTokens = 0;
+            for (String chat : allChats) {
+                long ex = exact.optLong(chat, 0);
+                long est = Math.round(chats.optLong(chat, 0) / 2.5f);
+                if ("~".equals(chat)) {
+                    totalTokens += Math.max(ex, est);
+                } else if (ex > 0) {
+                    totalTokens += ex;
+                } else {
+                    totalTokens += est;
+                }
+            }
+
+            contextExact = exact.toString();
             contextChats = chats.toString();
             contextChars = total;
-            contextTokens = Math.round(total / 2.5f);
+            contextTokens = totalTokens;
+            if (window > 0) {
+                contextWindow = window;
+            }
             contextChat = key;
-            return total != before || !key.equals(previous);
+            return total != before || totalTokens != beforeTokens || !key.equals(previous);
         }
 
         public int usedTokens() {
-            long chars = usedChars();
-            if (chars <= 0) {
-                return 0;
+            long base = contextBaseTokens;
+            if (base <= 0 && contextBaseChars > 0) {
+                base = Math.round(contextBaseChars / 2.5f);
             }
-            return (int) Math.max(1, Math.round(chars / 2.5));
+            return (int) Math.max(0, contextTokens - base);
         }
 
         public boolean measured() {
-            return contextChars > 0;
+            return contextChars > 0 || contextTokens > 0;
         }
 
         JSONObject toJson() {
@@ -222,6 +294,10 @@ public final class Store {
                 o.put("contextResetAt", contextResetAt);
                 o.put("contextChats", contextChats == null ? "{}" : contextChats);
                 o.put("contextItems", contextItems == null ? "{}" : contextItems);
+                o.put("contextExact", contextExact == null ? "{}" : contextExact);
+                o.put("contextBaseTokens", contextBaseTokens);
+                o.put("contextWindow", contextWindow);
+                o.put("color", color == null ? "" : color);
                 o.put("contextChat", contextChat == null ? "" : contextChat);
                 o.put("usageCount", usageCount);
                 o.put("usageDate", usageDate);
@@ -247,6 +323,10 @@ public final class Store {
             s.contextResetAt = o.optLong("contextResetAt", 0);
             s.contextChats = o.optString("contextChats", "{}");
             s.contextItems = o.optString("contextItems", "{}");
+            s.contextExact = o.optString("contextExact", "{}");
+            s.contextBaseTokens = o.optInt("contextBaseTokens", 0);
+            s.contextWindow = o.optInt("contextWindow", 0);
+            s.color = o.optString("color", "");
             s.contextChat = o.optString("contextChat", "");
             s.usageCount = o.optInt("usageCount", 0);
             s.usageDate = o.optString("usageDate", "");

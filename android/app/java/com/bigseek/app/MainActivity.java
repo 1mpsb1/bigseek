@@ -17,12 +17,11 @@ import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 
-import java.util.Comparator;
 import java.util.List;
 import java.util.Locale;
 
 public class MainActivity extends Activity {
-    private static final String VERSION = "1.0.1";
+    private static final String VERSION = "1.4.7";
 
     private Prefs prefs;
     private LinearLayout list;
@@ -39,6 +38,7 @@ public class MainActivity extends Activity {
 
         prefs = Prefs.load(this);
         list = findViewById(R.id.list);
+        Festive.install(this, prefs);
 
         List<Store.Session> sessions = Store.load(this);
         if (sessions.isEmpty()) {
@@ -57,6 +57,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         prefs = Prefs.load(this);
+        Festive.refresh(this, prefs);
         render();
         if (firstResume) {
             firstResume = false;
@@ -82,7 +83,7 @@ public class MainActivity extends Activity {
 
     private void preloadAll() {
         List<Store.Session> sessions = Store.load(this);
-        sessions.sort(Comparator.comparingInt(s -> s.slot));
+        sessions.sort(Ui.sessionOrder(prefs));
         if (sessions.isEmpty()) {
             return;
         }
@@ -108,7 +109,7 @@ public class MainActivity extends Activity {
         Store.Session target = prefs.lastSessionId.isEmpty()
                 ? null : Store.byId(this, prefs.lastSessionId);
         if (target == null) {
-            sessions.sort(Comparator.comparingInt(s -> s.slot));
+            sessions.sort(Ui.sessionOrder(prefs));
             target = sessions.get(sessions.size() - 1);
         }
         openSession(target);
@@ -117,7 +118,7 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------ list
     private void render() {
         List<Store.Session> sessions = Store.load(this);
-        sessions.sort(Comparator.comparingInt(s -> s.slot));
+        sessions.sort(Ui.sessionOrder(prefs));
         list.removeAllViews();
 
         if (sessions.isEmpty()) {
@@ -136,16 +137,26 @@ public class MainActivity extends Activity {
 
     private void addCard(Store.Session session, String state) {
         View card = getLayoutInflater().inflate(R.layout.item_session, list, false);
+        View accent = card.findViewById(R.id.accent);
         TextView avatar = card.findViewById(R.id.avatar);
         TextView name = card.findViewById(R.id.name);
         TextView sub = card.findViewById(R.id.sub);
         TextView badge = card.findViewById(R.id.badge);
         ProgressBar bar = card.findViewById(R.id.bar);
 
+        int color = Ui.colorValue(session.color);
+        if (color != 0) {
+            accent.setBackgroundColor(color);
+            accent.setVisibility(View.VISIBLE);
+            avatar.setBackground(Ui.circle(color));
+        } else {
+            accent.setVisibility(View.GONE);
+            avatar.setBackground(Ui.circle(Ui.avatarColor(session.id)));
+        }
+
         String initial = session.name.trim().isEmpty()
                 ? "?" : session.name.trim().substring(0, 1).toUpperCase(Locale.ROOT);
         avatar.setText(initial);
-        avatar.setBackground(Ui.circle(Ui.avatarColor(session.id)));
         name.setText(session.name);
 
         String badgeText = "";
@@ -180,7 +191,7 @@ public class MainActivity extends Activity {
         }
 
         String used = session.measured() ? Ui.group(session.usedTokens()) : "—";
-        String text = used + "/" + Ui.humanTokens(prefs.contextLimit)
+        String text = used + "/" + Ui.humanTokens(Ui.contextLimit(session, prefs))
                 + " · " + session.usageCount + " сообщ.";
         if (("blocked".equals(state) || "limited".equals(state)) && session.limitResetAt > 0) {
             String hint = Ui.resetHint(session.limitResetAt);
@@ -190,8 +201,9 @@ public class MainActivity extends Activity {
         }
         sub.setText(text);
 
-        int pct = prefs.contextLimit <= 0 ? 0
-                : Math.min(100, Math.round(session.usedTokens() * 100f / prefs.contextLimit));
+        int limit = Ui.contextLimit(session, prefs);
+        int pct = limit <= 0 ? 0
+                : Math.min(100, Math.round(session.usedTokens() * 100f / limit));
         bar.setProgress(pct);
 
         if ("blocked".equals(state)) {
@@ -236,6 +248,7 @@ public class MainActivity extends Activity {
         String[] items = {
                 "Открыть",
                 "Переименовать…",
+                "Цвет",
                 "Сбросить счётчик токенов",
                 "Сбросить статус",
                 "Очистить данные сайта…",
@@ -252,16 +265,20 @@ public class MainActivity extends Activity {
                             renameSession(session);
                             break;
                         case 2:
+                            pickColor(session);
+                            break;
+                        case 3:
                             session.contextBaseChars = session.contextChars;
+                            session.contextBaseTokens = (int) Math.max(0, session.contextTokens);
                             session.contextResetAt = System.currentTimeMillis();
                             Store.update(this, session);
                             render();
                             Ui.toast(this, "Счётчик токенов сброшен");
                             break;
-                        case 3:
+                        case 4:
                             resetStatus(session);
                             break;
-                        case 4:
+                        case 5:
                             clearData(session);
                             break;
                         default:
@@ -291,12 +308,25 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    private void pickColor(Store.Session session) {
+        Ui.appDialog(this)
+                .title("Цвет сессии")
+                .items(Ui.COLOR_LABELS, which -> {
+                    session.color = Ui.COLOR_KEYS[which];
+                    Store.update(this, session);
+                    render();
+                })
+                .negative("Отмена")
+                .show();
+    }
+
     private void resetStatus(Store.Session session) {
         session.status = "ok";
         session.statusReason = "";
         session.statusAt = System.currentTimeMillis();
         session.limitResetAt = 0;
         session.contextBaseChars = session.contextChars;
+        session.contextBaseTokens = (int) Math.max(0, session.contextTokens);
         Store.update(this, session);
         render();
         Ui.toast(this, "Статус сессии сброшен");
@@ -315,8 +345,11 @@ public class MainActivity extends Activity {
                     session.contextChars = 0;
                     session.contextTokens = 0;
                     session.contextBaseChars = 0;
+                    session.contextBaseTokens = 0;
+                    session.contextWindow = 0;
                     session.contextChats = "{}";
                     session.contextItems = "{}";
+                    session.contextExact = "{}";
                     session.contextChat = "";
                     session.lastUrl = "";
                     Store.update(this, session);
@@ -354,7 +387,7 @@ public class MainActivity extends Activity {
             Ui.toast(this, "Сессий пока нет");
             return;
         }
-        sessions.sort(Comparator.comparingInt(s -> s.slot));
+        sessions.sort(Ui.sessionOrder(prefs));
         String[] names = new String[sessions.size()];
         for (int i = 0; i < sessions.size(); i++) {
             Store.Session s = sessions.get(i);
@@ -465,6 +498,18 @@ public class MainActivity extends Activity {
         loadAll.setTextSize(13);
         loadAll.setChecked(prefs.loadAllSessions);
 
+        CheckBox sortByColor = new CheckBox(this);
+        sortByColor.setText("Сортировать сессии по цвету");
+        sortByColor.setTextColor(Color.WHITE);
+        sortByColor.setTextSize(13);
+        sortByColor.setChecked(prefs.sortByColor);
+
+        CheckBox festive = new CheckBox(this);
+        festive.setText("Новогоднее оформление");
+        festive.setTextColor(Color.WHITE);
+        festive.setTextSize(13);
+        festive.setChecked(prefs.festive);
+
         loadAll.setOnCheckedChangeListener((button, checked) -> {
             loadLast.setEnabled(!checked);
             if (checked) {
@@ -480,7 +525,7 @@ public class MainActivity extends Activity {
 
         addLabel(box, "Домен сайта");
         box.addView(domain);
-        addLabel(box, "Контекстное окно, тыс. токенов");
+        addLabel(box, "Контекстное окно, тыс. токенов (если сайт не сообщает)");
         box.addView(limit);
         addLabel(box, "Порог предупреждения, %");
         box.addView(warn);
@@ -498,9 +543,14 @@ public class MainActivity extends Activity {
         addLabel(box, "Запуск");
         box.addView(loadLast);
         box.addView(loadAll);
+        box.addView(sortByColor);
+        box.addView(festive);
 
         TextView hint = Ui.text(this,
-                "Загрузка всех сессий прогревает их страницы при запуске: старт дольше, "
+                "Счётчик берёт точные токены из IndexedDB сайта (как в «Quota used»); "
+                        + "если данных ещё нет — оценивает по тексту. Контекстное окно "
+                        + "берётся из настроек модели на сайте, ручное значение — запасное. "
+                        + "Загрузка всех сессий прогревает их страницы при запуске: старт дольше, "
                         + "но переключение между сессиями быстрее. Автосброс возвращает "
                         + "сессию в работу после сброса лимита или через заданное число часов. "
                         + "Автоперенос один раз упаковывает контекст при достижении порога. "
@@ -525,7 +575,10 @@ public class MainActivity extends Activity {
                             parseInt(transferPercent.getText().toString(), 90), 30, 99);
                     prefs.loadAllSessions = loadAll.isChecked();
                     prefs.loadLastSession = loadLast.isChecked() && !prefs.loadAllSessions;
+                    prefs.sortByColor = sortByColor.isChecked();
+                    prefs.festive = festive.isChecked();
                     prefs.save(this);
+                    Festive.refresh(this, prefs);
                     Ui.toast(this, "Настройки сохранены");
                 })
                 .negative("Отмена")
